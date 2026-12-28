@@ -806,6 +806,307 @@ async function createWorkflowSessionInner(
   // @ts-expect-error - `@types/node` says symbol is not valid, but it does work
   vmGlobalThis[STABLE_ULID] = generateUlid;
 
+  // `AbortController` and `AbortSignal` in the workflow VM are hook-backed
+  // for deterministic replay. The controller's abort() queues a hook resumption,
+  // and signal.aborted is updated when the hook event is processed during replay.
+  const WorkflowAbortSignal = createWorkflowAbortSignalClass();
+  registerWorkflowAbortSignalClass(vmGlobalThis, WorkflowAbortSignal);
+  (vmGlobalThis as any).AbortController = createCreateAbortController(
+    workflowContext,
+    WorkflowAbortSignal
+  );
+  (vmGlobalThis as any).AbortSignal = createAbortSignalConstructor(
+    vmGlobalThis.TypeError,
+    WorkflowAbortSignal
+  );
+
+  installSandboxGlobals(vmGlobalThis, useStep);
+  endVmTrace();
+
+  // Reuse compiled scripts by `(code, filename)`: compilation is deterministic
+  // and the filename preserves workflow source attribution in stack traces.
+  // The bundle registers workflows on `globalThis.__private_workflows`.
+  const { bundleScript, workflowLookupScript } =
+    compiledWorkflowScripts ??
+    (await compileWorkflowBundle(workflowCode, workflowRun.workflowName));
+  const workflowFn = await trace('workflow.bundle.evaluate', async () => {
+    try {
+      bundleScript.runInContext(context);
+    } catch (error) {
+      // Module-scope code of a dependency can need a Node.js global the
+      // sandbox lacks (`class extends EventTarget`).
+      annotateUnavailableGlobalError(error);
+      throw error;
+    }
+    return workflowLookupScript.runInContext(context);
+  });
+
+  if (typeof workflowFn !== 'function') {
+    throw new WorkflowNotRegisteredError(workflowRun.workflowName);
+  }
+
+  // Chain workflow argument hydration onto the promiseQueue so that the
+  // unconsumed event check (which waits for the queue to drain) doesn't
+  // fire during the async gap between run_started consumption and the
+  // workflow function subscribing its first step callbacks.
+  let args: unknown[] = [];
+  workflowContext.promiseQueue = workflowContext.promiseQueue.then(async () => {
+    // Include any residual payload preparation plus VM-local deserialization
+    // in the blocking boundary.
+    args = await trace('workflow.input.hydrate', async () => {
+      const prepared =
+        await replayPayloadCache.prepareWorkflowInput(workflowRun);
+      const hydrated = await hydrateWorkflowArguments(
+        workflowRun.input,
+        workflowRun.runId,
+        encryptionKey,
+        vmGlobalThis,
+        {},
+        prepared
+      );
+      // Later state changes may refer to the input's strings.
+      registerStateSource(vmGlobalThis, stateSourceId('run-input'), hydrated);
+      return hydrated;
+    });
+  });
+  await workflowContext.promiseQueue;
+
+  const failWorkflow = async (error: unknown): Promise<never> => {
+    // Control-flow signals are handled by the runtime and do not mean the
+    // workflow has terminally failed. `onWorkflowError` usually already moved
+    // the state machine, but a divergence can also arrive via a step
+    // promise's direct rejection (bypassing `onWorkflowError`); demote so
+    // every control-flow path converges on `replay` and a later resume falls
+    // back instead of throwing.
+    if (WorkflowSuspension.is(error) || ReplayDivergenceError.is(error)) {
+      if (state.type === 'running') state = { type: 'replay' };
+      throw error;
+    }
+    state = { type: 'completed' };
+    annotateUnavailableGlobalError(error);
+
+    await drainPendingQueueItems(
+      workflowRun.runId,
+      workflowContext.invocationsQueue,
+      vmGlobalThis,
+      workflowRun,
+      'failed',
+      drainPendingQueue
+    );
+
+    throw error;
+  };
+
+  const waitForExecution = async (
+    workflowBody: Promise<unknown>,
+    interruption: PromiseWithResolvers<never>
+  ): Promise<WorkflowResult> => {
+    let result: unknown;
+    try {
+      result = await Promise.race([workflowBody, interruption.promise]);
+    } catch (error) {
+      if (state.type === 'suspended' && error === state.suspension) {
+        return {
+          type: 'suspended',
+          suspension: state.suspension,
+          session,
+          // A suspension is not a settling point: the consumer for something
+          // held may well be registered by the replay that follows this one.
+          // So it is carried out for the span instead of being judged here.
+          parked: eventsConsumer.parkedSummary,
+        };
+      }
+      return failWorkflow(error);
+    }
+
+    state = { type: 'completed' };
+    // The consumer walks past events whose type carries no ordering claim and
+    // holds them for a consumer it expects a later `subscribe()` to register.
+    // The workflow function returning is the point where that expectation is
+    // settled: nothing more will subscribe, so anything still held was never
+    // anyone's, and completing here would drop it silently.
+    const stranded = eventsConsumer.strandedEvent;
+    if (stranded) {
+      return failWorkflow(
+        new ReplayDivergenceError(
+          `Replay finished without consuming event: eventType=${stranded.eventType}, correlationId=${stranded.correlationId}, eventId=${stranded.eventId}. ${describeDivergenceContext(stranded, workflowContext.invocationsQueue, eventsConsumer)}`,
+          { eventId: stranded.eventId }
+        )
+      );
+    }
+    try {
+      const output = await dehydrateWorkflowReturnValue(
+        result,
+        workflowRun.runId,
+        encryptionKey,
+        vmGlobalThis,
+        false,
+        // Only compression-capable runs (spec >= 5) may write compressed
+        // payloads. The serializer uses zstd when supported and may use gzip.
+        (workflowRun.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
+      );
+
+      await drainPendingQueueItems(
+        workflowRun.runId,
+        workflowContext.invocationsQueue,
+        vmGlobalThis,
+        workflowRun,
+        'completed',
+        drainPendingQueue
+      );
+
+      return { type: 'completed', output, resultType: typeof result };
+    } catch (error) {
+      return failWorkflow(error);
+    }
+  };
+
+  const workflowTraceContext = await createRefreshableTraceContext();
+  const replayTrace = await startTraceSpan('workflow.replay.execute');
+  const workflowBody = workflowTraceContext.run(async () =>
+    workflowFn(...args)
+  );
+
+  /**
+   * For each event this session consumed ahead of its write, at an id other
+   * than the one it committed under: that id. Keyed by the consumed event,
+   * not by its id: the id it was consumed at now belongs to the event another
+   * writer committed there, which this session may consume too.
+   */
+  const committedIds = new WeakMap<Event, string>();
+  /** Whether a rebase ever applied: the log may no longer extend by index. */
+  let rebased = false;
+  /** Events admitted below events consumed before them (see the rebase). */
+  const admittedBelow = new Set<string>();
+  const committedId = (event: Event): string =>
+    committedIds.get(event) ?? event.eventId;
+  /**
+   * The events of `nextEvents` this session has not consumed, when the rest
+   * of it is what the session consumed under the rebase: every consumed
+   * event present at its committed id, in the order consumed (apart from the
+   * ones admitted below), and every new event below the last of them one the
+   * rebase admits. `undefined` when not, or when nothing is new.
+   */
+  const rebasedExtension = (
+    nextEvents: Event[],
+    rebase: WorkflowSessionRebase | undefined
+  ): Event[] | undefined => {
+    if (rebase) {
+      // Only an event consumed before this rebase can be one it renames: the
+      // event that committed at a renamed id reaches the session with this
+      // rebase at the earliest.
+      for (const event of eventsConsumer.events) {
+        if (committedIds.has(event)) continue;
+        const committed = rebase.aliases.get(event.eventId);
+        if (committed !== undefined) committedIds.set(event, committed);
+      }
+    }
+    const indexById = new Map<string, number>();
+    for (const [index, event] of nextEvents.entries()) {
+      indexById.set(event.eventId, index);
+    }
+    const consumedIds = new Set<string>();
+    let last = -1;
+    for (const event of eventsConsumer.events) {
+      const id = committedId(event);
+      const index = indexById.get(id);
+      if (index === undefined) return undefined;
+      // Two consumed events at one committed id: not a log this session
+      // can be matched against.
+      if (consumedIds.has(id)) return undefined;
+      consumedIds.add(id);
+      if (admittedBelow.has(id)) continue;
+      if (index < last) return undefined;
+      last = index;
+    }
+    const fresh: Event[] = [];
+    for (const [index, event] of nextEvents.entries()) {
+      if (consumedIds.has(event.eventId)) continue;
+      if (index < last) {
+        if (!rebase?.admitBelow(event)) return undefined;
+        admittedBelow.add(event.eventId);
+      }
+      fresh.push(event);
+    }
+    return fresh.length > 0 ? fresh : undefined;
+  };
+
+  const session: WorkflowSession = {
+    workflowRun,
+    argumentCount: args.length,
+    async resume(nextEvents, rebase) {
+      switch (state.type) {
+        case 'suspended': {
+          if (rebase || rebased) {
+            rebased = true;
+            const fresh = rebasedExtension(nextEvents, rebase);
+            if (!fresh) {
+              state = { type: 'replay' };
+              return { type: 'replay' };
+            }
+            const interruption = withResolvers<never>();
+            state = { type: 'running', interruption };
+            workflowContext.suspensionGeneration++;
+            workflowTraceContext.refresh();
+            eventsConsumer.append(fresh);
+            return waitForExecution(workflowBody, interruption);
+          }
+          // The full O(known events) prefix compare is required: the runtime
+          // usually grows one array in place, but its wait-completion and
+          // stale-reload paths REPLACE the array with a fresh full fetch, so
+          // a rewritten prefix is a real input, not paranoia. The compares
+          // are cheap string equality and dwarfed by the replay they avoid.
+          const knownEvents = eventsConsumer.events;
+          const isStrictExtension =
+            nextEvents.length > knownEvents.length &&
+            knownEvents.every(
+              (event, index) => event.eventId === nextEvents[index].eventId
+            );
+          if (!isStrictExtension) {
+            state = { type: 'replay' };
+            return { type: 'replay' };
+          }
+          const interruption = withResolvers<never>();
+          state = { type: 'running', interruption };
+          workflowContext.suspensionGeneration++;
+          workflowTraceContext.refresh();
+          eventsConsumer.append(nextEvents.slice(knownEvents.length));
+          return waitForExecution(workflowBody, interruption);
+        }
+        case 'replay':
+          return { type: 'replay' };
+        case 'completed':
+        case 'running':
+          throw new WorkflowRuntimeError(
+            `Cannot resume ${state.type} workflow "${workflowRun.runId}"`
+          );
+      }
+      state satisfies never;
+    },
+  };
+
+  // The replay span measures the user function without becoming its ambient
+  // context. The workflow promise stays pending across retained resumes, so an
+  // active replay span here would remain captured after that span has ended.
+  const execution = waitForExecution(workflowBody, initialInterruption);
+  void execution.then(replayTrace.end, replayTrace.fail);
+
+  return {
+    session,
+    execution,
+  };
+}
+
+/**
+ * Installs the workflow sandbox's web globals: `fetch` and the timer
+ * functions that throw helpful errors, `Request` and `Response` whose body
+ * readers are the built-in steps `useStep` makes, the stream classes, the
+ * host's `console` and the AI Gateway's request-context symbol.
+ */
+export function installSandboxGlobals(
+  vmGlobalThis: typeof globalThis,
+  useStep: ReturnType<typeof createUseStep>
+): void {
   // Workflow code must import the deterministic `fetch` step from `workflow`.
   vmGlobalThis.fetch = () => {
     throw new vmGlobalThis.Error(
@@ -849,20 +1150,6 @@ async function createWorkflowSessionInner(
       slug: ERROR_SLUGS.TIMEOUT_FUNCTIONS_IN_WORKFLOW,
     });
   };
-
-  // `AbortController` and `AbortSignal` in the workflow VM are hook-backed
-  // for deterministic replay. The controller's abort() queues a hook resumption,
-  // and signal.aborted is updated when the hook event is processed during replay.
-  const WorkflowAbortSignal = createWorkflowAbortSignalClass();
-  registerWorkflowAbortSignalClass(vmGlobalThis, WorkflowAbortSignal);
-  (vmGlobalThis as any).AbortController = createCreateAbortController(
-    workflowContext,
-    WorkflowAbortSignal
-  );
-  (vmGlobalThis as any).AbortSignal = createAbortSignalConstructor(
-    vmGlobalThis.TypeError,
-    WorkflowAbortSignal
-  );
 
   // `Request` and `Response` are special built-in classes that invoke steps
   // for the `json()`, `text()` and `arrayBuffer()` instance methods
@@ -1295,278 +1582,4 @@ async function createWorkflowSessionInner(
   vmGlobalThis[SYMBOL_FOR_REQ_CONTEXT] = (globalThis as any)[
     SYMBOL_FOR_REQ_CONTEXT
   ];
-  endVmTrace();
-
-  // Reuse compiled scripts by `(code, filename)`: compilation is deterministic
-  // and the filename preserves workflow source attribution in stack traces.
-  // The bundle registers workflows on `globalThis.__private_workflows`.
-  const { bundleScript, workflowLookupScript } =
-    compiledWorkflowScripts ??
-    (await compileWorkflowBundle(workflowCode, workflowRun.workflowName));
-  const workflowFn = await trace('workflow.bundle.evaluate', async () => {
-    try {
-      bundleScript.runInContext(context);
-    } catch (error) {
-      // Module-scope code of a dependency can need a Node.js global the
-      // sandbox lacks (`class extends EventTarget`).
-      annotateUnavailableGlobalError(error);
-      throw error;
-    }
-    return workflowLookupScript.runInContext(context);
-  });
-
-  if (typeof workflowFn !== 'function') {
-    throw new WorkflowNotRegisteredError(workflowRun.workflowName);
-  }
-
-  // Chain workflow argument hydration onto the promiseQueue so that the
-  // unconsumed event check (which waits for the queue to drain) doesn't
-  // fire during the async gap between run_started consumption and the
-  // workflow function subscribing its first step callbacks.
-  let args: unknown[] = [];
-  workflowContext.promiseQueue = workflowContext.promiseQueue.then(async () => {
-    // Include any residual payload preparation plus VM-local deserialization
-    // in the blocking boundary.
-    args = await trace('workflow.input.hydrate', async () => {
-      const prepared =
-        await replayPayloadCache.prepareWorkflowInput(workflowRun);
-      const hydrated = await hydrateWorkflowArguments(
-        workflowRun.input,
-        workflowRun.runId,
-        encryptionKey,
-        vmGlobalThis,
-        {},
-        prepared
-      );
-      // Later state changes may refer to the input's strings.
-      registerStateSource(vmGlobalThis, stateSourceId('run-input'), hydrated);
-      return hydrated;
-    });
-  });
-  await workflowContext.promiseQueue;
-
-  const failWorkflow = async (error: unknown): Promise<never> => {
-    // Control-flow signals are handled by the runtime and do not mean the
-    // workflow has terminally failed. `onWorkflowError` usually already moved
-    // the state machine, but a divergence can also arrive via a step
-    // promise's direct rejection (bypassing `onWorkflowError`); demote so
-    // every control-flow path converges on `replay` and a later resume falls
-    // back instead of throwing.
-    if (WorkflowSuspension.is(error) || ReplayDivergenceError.is(error)) {
-      if (state.type === 'running') state = { type: 'replay' };
-      throw error;
-    }
-    state = { type: 'completed' };
-    annotateUnavailableGlobalError(error);
-
-    await drainPendingQueueItems(
-      workflowRun.runId,
-      workflowContext.invocationsQueue,
-      vmGlobalThis,
-      workflowRun,
-      'failed',
-      drainPendingQueue
-    );
-
-    throw error;
-  };
-
-  const waitForExecution = async (
-    workflowBody: Promise<unknown>,
-    interruption: PromiseWithResolvers<never>
-  ): Promise<WorkflowResult> => {
-    let result: unknown;
-    try {
-      result = await Promise.race([workflowBody, interruption.promise]);
-    } catch (error) {
-      if (state.type === 'suspended' && error === state.suspension) {
-        return {
-          type: 'suspended',
-          suspension: state.suspension,
-          session,
-          // A suspension is not a settling point: the consumer for something
-          // held may well be registered by the replay that follows this one.
-          // So it is carried out for the span instead of being judged here.
-          parked: eventsConsumer.parkedSummary,
-        };
-      }
-      return failWorkflow(error);
-    }
-
-    state = { type: 'completed' };
-    // The consumer walks past events whose type carries no ordering claim and
-    // holds them for a consumer it expects a later `subscribe()` to register.
-    // The workflow function returning is the point where that expectation is
-    // settled: nothing more will subscribe, so anything still held was never
-    // anyone's, and completing here would drop it silently.
-    const stranded = eventsConsumer.strandedEvent;
-    if (stranded) {
-      return failWorkflow(
-        new ReplayDivergenceError(
-          `Replay finished without consuming event: eventType=${stranded.eventType}, correlationId=${stranded.correlationId}, eventId=${stranded.eventId}. ${describeDivergenceContext(stranded, workflowContext.invocationsQueue, eventsConsumer)}`,
-          { eventId: stranded.eventId }
-        )
-      );
-    }
-    try {
-      const output = await dehydrateWorkflowReturnValue(
-        result,
-        workflowRun.runId,
-        encryptionKey,
-        vmGlobalThis,
-        false,
-        // Only compression-capable runs (spec >= 5) may write compressed
-        // payloads. The serializer uses zstd when supported and may use gzip.
-        (workflowRun.specVersion ?? 0) >= SPEC_VERSION_SUPPORTS_COMPRESSION
-      );
-
-      await drainPendingQueueItems(
-        workflowRun.runId,
-        workflowContext.invocationsQueue,
-        vmGlobalThis,
-        workflowRun,
-        'completed',
-        drainPendingQueue
-      );
-
-      return { type: 'completed', output, resultType: typeof result };
-    } catch (error) {
-      return failWorkflow(error);
-    }
-  };
-
-  const workflowTraceContext = await createRefreshableTraceContext();
-  const replayTrace = await startTraceSpan('workflow.replay.execute');
-  const workflowBody = workflowTraceContext.run(async () =>
-    workflowFn(...args)
-  );
-
-  /**
-   * For each event this session consumed ahead of its write, at an id other
-   * than the one it committed under: that id. Keyed by the consumed event,
-   * not by its id: the id it was consumed at now belongs to the event another
-   * writer committed there, which this session may consume too.
-   */
-  const committedIds = new WeakMap<Event, string>();
-  /** Whether a rebase ever applied: the log may no longer extend by index. */
-  let rebased = false;
-  /** Events admitted below events consumed before them (see the rebase). */
-  const admittedBelow = new Set<string>();
-  const committedId = (event: Event): string =>
-    committedIds.get(event) ?? event.eventId;
-  /**
-   * The events of `nextEvents` this session has not consumed, when the rest
-   * of it is what the session consumed under the rebase: every consumed
-   * event present at its committed id, in the order consumed (apart from the
-   * ones admitted below), and every new event below the last of them one the
-   * rebase admits. `undefined` when not, or when nothing is new.
-   */
-  const rebasedExtension = (
-    nextEvents: Event[],
-    rebase: WorkflowSessionRebase | undefined
-  ): Event[] | undefined => {
-    if (rebase) {
-      // Only an event consumed before this rebase can be one it renames: the
-      // event that committed at a renamed id reaches the session with this
-      // rebase at the earliest.
-      for (const event of eventsConsumer.events) {
-        if (committedIds.has(event)) continue;
-        const committed = rebase.aliases.get(event.eventId);
-        if (committed !== undefined) committedIds.set(event, committed);
-      }
-    }
-    const indexById = new Map<string, number>();
-    for (const [index, event] of nextEvents.entries()) {
-      indexById.set(event.eventId, index);
-    }
-    const consumedIds = new Set<string>();
-    let last = -1;
-    for (const event of eventsConsumer.events) {
-      const id = committedId(event);
-      const index = indexById.get(id);
-      if (index === undefined) return undefined;
-      // Two consumed events at one committed id: not a log this session
-      // can be matched against.
-      if (consumedIds.has(id)) return undefined;
-      consumedIds.add(id);
-      if (admittedBelow.has(id)) continue;
-      if (index < last) return undefined;
-      last = index;
-    }
-    const fresh: Event[] = [];
-    for (const [index, event] of nextEvents.entries()) {
-      if (consumedIds.has(event.eventId)) continue;
-      if (index < last) {
-        if (!rebase?.admitBelow(event)) return undefined;
-        admittedBelow.add(event.eventId);
-      }
-      fresh.push(event);
-    }
-    return fresh.length > 0 ? fresh : undefined;
-  };
-
-  const session: WorkflowSession = {
-    workflowRun,
-    argumentCount: args.length,
-    async resume(nextEvents, rebase) {
-      switch (state.type) {
-        case 'suspended': {
-          if (rebase || rebased) {
-            rebased = true;
-            const fresh = rebasedExtension(nextEvents, rebase);
-            if (!fresh) {
-              state = { type: 'replay' };
-              return { type: 'replay' };
-            }
-            const interruption = withResolvers<never>();
-            state = { type: 'running', interruption };
-            workflowContext.suspensionGeneration++;
-            workflowTraceContext.refresh();
-            eventsConsumer.append(fresh);
-            return waitForExecution(workflowBody, interruption);
-          }
-          // The full O(known events) prefix compare is required: the runtime
-          // usually grows one array in place, but its wait-completion and
-          // stale-reload paths REPLACE the array with a fresh full fetch, so
-          // a rewritten prefix is a real input, not paranoia. The compares
-          // are cheap string equality and dwarfed by the replay they avoid.
-          const knownEvents = eventsConsumer.events;
-          const isStrictExtension =
-            nextEvents.length > knownEvents.length &&
-            knownEvents.every(
-              (event, index) => event.eventId === nextEvents[index].eventId
-            );
-          if (!isStrictExtension) {
-            state = { type: 'replay' };
-            return { type: 'replay' };
-          }
-          const interruption = withResolvers<never>();
-          state = { type: 'running', interruption };
-          workflowContext.suspensionGeneration++;
-          workflowTraceContext.refresh();
-          eventsConsumer.append(nextEvents.slice(knownEvents.length));
-          return waitForExecution(workflowBody, interruption);
-        }
-        case 'replay':
-          return { type: 'replay' };
-        case 'completed':
-        case 'running':
-          throw new WorkflowRuntimeError(
-            `Cannot resume ${state.type} workflow "${workflowRun.runId}"`
-          );
-      }
-      state satisfies never;
-    },
-  };
-
-  // The replay span measures the user function without becoming its ambient
-  // context. The workflow promise stays pending across retained resumes, so an
-  // active replay span here would remain captured after that span has ended.
-  const execution = waitForExecution(workflowBody, initialInterruption);
-  void execution.then(replayTrace.end, replayTrace.fail);
-
-  return {
-    session,
-    execution,
-  };
 }
